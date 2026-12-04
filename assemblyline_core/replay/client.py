@@ -381,7 +381,7 @@ class DirectClient(ClientBase):
         self.classification = forge.get_classification()
         self.datastore = forge.get_datastore(config=config)
         self.queues = {
-            queue_type: NamedQueue(f"replay_{queue_type}", host=redis)
+            queue_type: NamedQueue(f"replay_{queue_type}", host=redis_persist)
             for queue_type in INPUT_TYPES + ['file']
         }
         self.checkpoint_hash = Hash('replay_checkpoints', redis_persist)
