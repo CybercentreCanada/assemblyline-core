@@ -15,7 +15,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from string import Template
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List
 
 import elasticapm
 import yaml
@@ -35,7 +35,7 @@ from assemblyline.common.version import FRAMEWORK_VERSION, SYSTEM_VERSION
 from assemblyline.odm.messages.changes import Operation, ServiceChange
 from assemblyline.odm.messages.scaler_heartbeat import Metrics
 from assemblyline.odm.messages.scaler_status_heartbeat import Status
-from assemblyline.odm.models.config import Mount
+from assemblyline.odm.models.config import Mount, Selector, Toleration
 from assemblyline.odm.models.service import DockerConfig, EnvironmentVariable, Service
 from assemblyline.remote.datatypes.events import EventSender, EventWatcher
 from assemblyline.remote.datatypes.exporting_counter import export_metrics_once
@@ -79,6 +79,9 @@ DOCKER_CONFIGURATION_VOLUME = os.getenv('DOCKER_CONFIGURATION_VOLUME', None)
 SERVICE_API_HOST = os.getenv('SERVICE_API_HOST', None)
 SERVICE_API_KEY = os.getenv('SERVICE_API_KEY', None)
 INTERNAL_ENCRYPT = bool(SERVICE_API_HOST and SERVICE_API_HOST.startswith('https'))
+
+DEFAULT_SERVICE_PRIORITY = "al-service-priority"
+DEFAULT_CORE_PRIORITY = "al-core-priority"
 
 
 @contextmanager
@@ -126,11 +129,23 @@ class ServiceProfile:
     This includes how the service should be run, and conditions related to the scaling of the service.
     """
 
-    def __init__(self, name: str, container_config: DockerConfig, config_blob: str = '',
-                 min_instances: int = 0, max_instances: Optional[int] = None, growth: float = 600,
-                 shrink: Optional[float] = None, backlog: int = 500, queue: Optional[PriorityQueue] = None,
-                 shutdown_seconds: int = 30, dependency_blobs: Optional[dict[str, str]] = None,
-                 privileged: bool = False):
+    def __init__(
+        self,
+        name: str,
+        container_config: DockerConfig,
+        config_blob: str = "",
+        min_instances: int = 0,
+        max_instances: Optional[int] = None,
+        growth: float = 600,
+        shrink: Optional[float] = None,
+        backlog: int = 500,
+        queue: Optional[PriorityQueue] = None,
+        shutdown_seconds: int = 30,
+        dependency_blobs: Optional[dict[str, str]] = None,
+        privileged: bool = False,
+        node_affinity: Optional[Selector] = None,
+        node_tolerations: Optional[List[Toleration]] = None,
+    ):
         """
         :param name: Name of the service to manage
         :param container_config: Instructions on how to start this service
@@ -170,6 +185,10 @@ class ServiceProfile:
         self.queue_length = 0
         self.duty_cycle = 0.0
         self.last_update = 0.0
+
+        # Controls which node to schedule the service pods on
+        self.node_affinity = node_affinity
+        self.node_tolerations = node_tolerations
 
     @property
     def cpu(self):
@@ -253,7 +272,9 @@ class ServiceProfile:
             shrink=self.shrink_threshold,
             backlog=self.backlog,
             shutdown_seconds=self.shutdown_seconds,
-            privileged=self.privileged
+            privileged=self.privileged,
+            node_affinity=self.node_affinity,
+            node_tolerations=self.node_tolerations,
         )
         prof.desired_instances = self.desired_instances
         prof.running_instances = self.running_instances
@@ -261,11 +282,21 @@ class ServiceProfile:
         prof.queue_length = self.queue_length
         prof.duty_cycle = self.duty_cycle
         prof.last_update = self.last_update
+
         return prof
 
 
 class ScalerServer(ThreadedCoreBase):
-    def __init__(self, config=None, datastore=None, redis=None, redis_persist=None):
+
+    def __init__(
+        self,
+        config=None,
+        datastore=None,
+        redis=None,
+        redis_persist=None,
+        service_priority: str = "",
+        core_priority: str = "",
+    ):
         super().__init__('assemblyline.scaler', config=config, datastore=datastore,
                          redis=redis, redis_persist=redis_persist)
 
@@ -275,6 +306,15 @@ class ScalerServer(ThreadedCoreBase):
         self.service_watcher_wakeup = threading.Event()
         self.service_change_watcher = EventWatcher(self.redis, deserializer=ServiceChange.deserialize)
         self.service_change_watcher.register('changes.services.*', self._handle_service_change_event)
+
+        self.service_node_affinity_map = dict()
+        self.service_node_tolerations_map = dict()
+
+        for node_priority in self.config.core.scaler.service_node_selection:
+            if node_priority.affinity:
+                self.service_node_affinity_map.update({node_priority.service_name: node_priority.affinity})
+            if node_priority.tolerations:
+                self.service_node_tolerations_map.update({node_priority.service_name: node_priority.tolerations})
 
         core_env: dict[str, str] = {}
 
@@ -335,10 +375,14 @@ class ScalerServer(ThreadedCoreBase):
 
         if KUBERNETES_AL_CONFIG:
             self.log.info(f"Loading Kubernetes cluster interface on namespace: {NAMESPACE}")
+
             self.controller = KubernetesController(
-                logger=self.log, prefix='alsvc_', labels=labels,
-                namespace=NAMESPACE, priority='al-service-priority',
-                dependency_priority='al-core-priority',
+                logger=self.log,
+                prefix="alsvc_",
+                labels=labels,
+                namespace=NAMESPACE,
+                priority=service_priority if service_priority else DEFAULT_SERVICE_PRIORITY,
+                dependency_priority=core_priority if core_priority else DEFAULT_CORE_PRIORITY,
                 cpu_reservation=self.config.services.cpu_reservation,
                 cpu_slack=self.config.services.cpu_slack,
                 linux_node_selector=self.config.core.scaler.linux_node_selector,
@@ -347,7 +391,7 @@ class ScalerServer(ThreadedCoreBase):
                 cluster_pod_list=self.config.core.scaler.cluster_pod_list,
                 enable_pod_security=self.config.core.scaler.enable_pod_security,
                 default_service_tolerations=service_defaults_config.tolerations,
-                priv_labels=priv_labels
+                priv_labels=priv_labels,
             )
 
             # Add global configuration for privileged services
@@ -443,6 +487,7 @@ class ScalerServer(ThreadedCoreBase):
         # We need to hold the lock the whole time we add the service,
         # we don't want the scaling thread trying to adjust the scale of a
         # deployment we haven't added to the system yet
+
         with self.profiles_lock:
             profile.desired_instances = max(self.controller.get_target(profile.name), profile.min_instances)
             profile.running_instances = profile.desired_instances
@@ -500,7 +545,7 @@ class ScalerServer(ThreadedCoreBase):
                             # Assume there was no backlog initially if the service is new since last sync
                             last_synced_backlog = 0
                             if last_synced_profiles.get(service):
-                                 last_synced_backlog = last_synced_profiles[service].backlog
+                                last_synced_backlog = last_synced_profiles[service].backlog
 
                             # Check to see if the backlog has increased and if the service has been running since
                             if profile.backlog and profile.backlog >= last_synced_backlog and \
@@ -540,6 +585,9 @@ class ScalerServer(ThreadedCoreBase):
         default_settings = self.config.core.scaler.service_defaults
         image_variables: defaultdict[str, str] = defaultdict(str)
         image_variables.update(self.config.services.image_variables)
+
+        node_affinity = self.service_node_affinity_map.get(name, None)
+        node_tolerations = self.service_node_tolerations_map.get(name, None)
 
         def prepare_container(docker_config: DockerConfig) -> DockerConfig:
             docker_config.image = Template(docker_config.image).safe_substitute(image_variables)
@@ -663,21 +711,25 @@ class ScalerServer(ThreadedCoreBase):
                     if name not in self.profiles:
                         self.log.info("Adding %s%s to scaling",
                                       'privileged ' if service.privileged else '', service.name)
-                        self.add_service(ServiceProfile(
-                            name=name,
-                            min_instances=min_instances,
-                            growth=default_settings.growth,
-                            shrink=default_settings.shrink,
-                            config_blob=config_blob,
-                            dependency_blobs=dependency_blobs,
-                            backlog=default_settings.backlog,
-                            max_instances=service.licence_count,
-                            container_config=docker_config,
-                            queue=get_service_queue(name, self.redis),
-                            # Give service an extra 30 seconds to upload results
-                            shutdown_seconds=service.timeout + 30,
-                            privileged=service.privileged
-                        ))
+                        self.add_service(
+                            ServiceProfile(
+                                name=name,
+                                min_instances=min_instances,
+                                growth=default_settings.growth,
+                                shrink=default_settings.shrink,
+                                config_blob=config_blob,
+                                dependency_blobs=dependency_blobs,
+                                backlog=default_settings.backlog,
+                                max_instances=service.licence_count,
+                                container_config=docker_config,
+                                queue=get_service_queue(name, self.redis),
+                                # Give service an extra 30 seconds to upload results
+                                shutdown_seconds=service.timeout + 30,
+                                privileged=service.privileged,
+                                node_affinity=node_affinity,
+                                node_tolerations=node_tolerations,
+                            )
+                        )
 
                     # Update RAM, CPU, licence requirements for running services
                     else:
@@ -783,10 +835,10 @@ class ScalerServer(ThreadedCoreBase):
                             pool.call(self.controller.set_target, name, profile.desired_instances)
                             targets[name] = profile.desired_instances
 
-                #
-                #   2.  Any processes that aren't reaching their min_instances target must be given
-                #       more resources before anyone else is considered.
-                #
+                    #
+                    #   2.  Any processes that aren't reaching their min_instances target must be given
+                    #       more resources before anyone else is considered.
+                    #
                     for name, profile in all_profiles.items():
                         if targets[name] < profile.min_instances:
                             self.log.info(f"{name} isn't meeting minimum allocation "
