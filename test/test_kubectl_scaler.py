@@ -111,20 +111,25 @@ def kubectl_api(new_config):
         app_api.create_namespaced_deployment(body=deployment, namespace=test_data.namespace)
 
         # create more nodes for testing with taint specific to the current test's deployment
-        node1 = V1Node(metadata=V1ObjectMeta(name=test_data.node_1),
-                       status=V1NodeStatus(allocatable=pod_allocation, capacity=pod_allocation),
-                       spec=V1NodeSpec(taints=test_data.default_node_taints))
-        core_api.create_node(node1)
+        nodes = range(1, 4)
+        for node_num in nodes:
+            # create node with default taints
+            core_api.create_node(V1Node(metadata=V1ObjectMeta(name=getattr(test_data, f"node_{node_num}")),
+                                        status=V1NodeStatus(allocatable=pod_allocation, capacity=pod_allocation),
+                                        spec=V1NodeSpec(taints=test_data.default_node_taints)))
 
-        node2 = V1Node(metadata=V1ObjectMeta(name=test_data.node_2),
-                       status=V1NodeStatus(allocatable=pod_allocation, capacity=pod_allocation),
-                       spec=V1NodeSpec(taints=test_data.default_node_taints))
-        core_api.create_node(node2)
+        node2 = V1Node(metadata=V1ObjectMeta(name=test_data.node_2, labels={"label1": "test1"}))
+        core_api.patch_node(body=node2, name=test_data.node_2)
 
-        node3 = V1Node(metadata=V1ObjectMeta(name=test_data.node_3),
-                       status=V1NodeStatus(allocatable=pod_allocation, capacity=pod_allocation),
-                       spec=V1NodeSpec(taints=test_data.default_node_taints))
-        core_api.create_node(node3)
+        node3 = V1Node(
+            metadata=V1ObjectMeta(name=test_data.node_3, labels={"label1": "test1"}),
+            spec=V1NodeSpec(taints=[
+                *test_data.default_node_taints,
+                V1Taint(effect="NoSchedule", key="taint1", value="value1"),
+            ]),
+        )
+        core_api.patch_node(body=node3, name=test_data.node_3)
+
         # add default service taint so other test instance cannot run on the same nodes
         new_config.core.scaler.service_defaults.tolerations = test_data.default_service_tolerations
 
@@ -135,264 +140,111 @@ def kubectl_api(new_config):
 
         core_api.delete_namespace(name=test_data.namespace, grace_period_seconds=0)
         core_api.delete_node(test_data.core_node)
-        core_api.delete_node(test_data.node_1)
-        core_api.delete_node(test_data.node_2)
-        core_api.delete_node(test_data.node_3)
+        for node_num in nodes:
+            core_api.delete_node(getattr(test_data, f"node_{node_num}"))
 
 
-@patch("assemblyline_core.scaler.scaler_server.KUBERNETES_AL_CONFIG", "true")
-def test_create_service_with_node_selector_no_taint(new_config, datastore_connection, redis_connection, kubectl_api):
+@pytest.fixture(scope="function")
+def scaler(request, new_config, datastore_connection, redis_connection, kubectl_api):
+    test_data, _, _ = kubectl_api
 
-    test_data, core_api, _ = kubectl_api
+    # set service node selection based on test param
+    service_node_selection = [
+        ServiceNodeSelection(selection)
+        for selection in getattr(request, "param", [])
+    ]
+    new_config.core.scaler.service_node_selection = service_node_selection
 
-    namespace = test_data.namespace
-    # Test Kubernetes nodes labels and taints are setup as such
-    # Labels:
-    # node1 -> no test label
-    # node2 -> label1: test1
-    # node3 -> label1: test1
-    # Taints:
-    # node1 -> no test taint
-    # node2 -> no test taint
-    # node3 -> key1:value1 (NoSchedule)
-
-    # patch nodes with labels to test selector and tolerations
-    node2 = V1Node(metadata=V1ObjectMeta(name=test_data.node_2, labels={"label1": "test1"}))
-    core_api.patch_node(body=node2, name=test_data.node_2)
-
-    # applying taint to nodes and also retaining the default taint for this entire environment
-    node_taints = test_data.default_node_taints
-    node_taints.append(V1Taint(effect="NoSchedule", key="taint1", value="value1"))
-    node3 = V1Node(metadata=V1ObjectMeta(name=test_data.node_3, labels={"label1": "test1"}),
-                   spec=V1NodeSpec(taints=node_taints))
-    core_api.patch_node(body=node3, name=test_data.node_3)
-
-    # service-1: selector label1:test1 => can only be scheduled on node2 (no toleration)
-    # service-2: selector label1:test1, toleration for key1:value1 => can be scheduled on node2, node3
-    # service-3: no selector => can be scheduled on node1, node2
-
-    service_priority1 = ServiceNodeSelection({
-        "service_name": "service-1",
-        "affinity": {"label": [{"key": "label1", "operator": "In", "values": ["test1"]}]}})
-
-    new_config.core.scaler.service_node_selection = [service_priority1]
-
-    scaler = None
-    with patch("assemblyline_core.scaler.scaler_server.NAMESPACE", namespace):
-        scaler = ScalerServer(config=new_config, datastore=datastore_connection, redis=redis_connection,
-                              redis_persist=redis_connection,
-                              service_priority=test_data.service_priority, core_priority=test_data.core_priority)
-
-    assert scaler is not None
-    assert scaler.service_node_affinity_map.get("service-1") is not None
-    assert scaler.service_node_tolerations_map.get("service-1") is None
-
-    # Scenario: service 1 can only be scheduled on node2 and each of the 3 nodes only have capacity of 1 pod.
-    # Expected: service 1 has 1 running pod on node2 and have 2 pods on pending.
-    test_service = Service(
-        {
-            "name": "service-1",
-            "version": f'{FRAMEWORK_VERSION}.{SYSTEM_VERSION}.-1',
-            "enabled": True,
-            "docker_config": {"image": "somefakedockerimage:latest"},
-            "min_instances": 3
-        })
-    scaler._sync_service(test_service)
-
-    service_pods = None
-    pod_running = []
-    pod_pending = []
-
-    # retry getting service pods to give kubernetes a few seconds to create pods
-    for _i in range(5):
-        service_pods = core_api.list_namespaced_pod(namespace=namespace,
-                                                    label_selector=f'component={test_service.name}')
-
-        pod_running = list(filter(lambda p: p.status.phase == "Running", service_pods.items))
-        pod_pending = list(filter(lambda p: p.status.phase == "Pending", service_pods.items))
-        if len(service_pods.items) >= test_service.min_instances and len(pod_running) == 1:
-            break
-        sleep(1)
-
-    assert service_pods is not None
-    assert len(service_pods.items) == test_service.min_instances
-
-    assert len(pod_running) == 1
-    assert len(pod_running) + len(pod_pending) == test_service.min_instances
-
-    # make sure the running pod is actually scheduled on node2
-    assert pod_running[0].spec.node_name == test_data.node_2
-
-
-@patch("assemblyline_core.scaler.scaler_server.KUBERNETES_AL_CONFIG", "true")
-def test_create_service_with_node_selector_with_taint(new_config, datastore_connection, redis_connection, kubectl_api):
-
-    test_data, core_api, _ = kubectl_api
-
-    namespace = test_data.namespace
-    # Test Kubernetes nodes labels and taints are setup as such
-    # Labels:
-    # node1 -> no test label
-    # node2 -> label1: test1
-    # node3 -> label1: test1
-    # Taints:
-    # node1 -> no test taint
-    # node2 -> no test taint
-    # node3 -> key1:value1 (NoSchedule)
-
-    # patch nodes with labels to test selector and tolerations
-    node2 = V1Node(metadata=V1ObjectMeta(name=test_data.node_2, labels={"label1": "test1"}))
-    core_api.patch_node(body=node2, name=test_data.node_2)
-
-    # applying taint to nodes and also retaining the default taint for this entire environment
-    node_taints = test_data.default_node_taints
-    node_taints.append(V1Taint(effect="NoSchedule", key="taint1", value="value1"))
-    node3 = V1Node(metadata=V1ObjectMeta(name=test_data.node_3, labels={"label1": "test1"}),
-                   spec=V1NodeSpec(taints=node_taints))
-    core_api.patch_node(body=node3, name=test_data.node_3)
-
-    # service-1: selector label1:test1 => can only be scheduled on node2 (no toleration)
-    # service-2: selector label1:test1, toleration for key1:value1 => can be scheduled on node2, node3
-    # service-3: no selector => can be scheduled on node1, node2
-
-    service_priority1 = ServiceNodeSelection({
-        "service_name": "service-1",
-        "affinity": {"label": [{"key": "label1", "operator": "In", "values": ["test1"]}]},
-        "tolerations": [{"key": "taint1", "operator": "Exists", "effect": "NoSchedule"}]})
-
-    new_config.core.scaler.service_node_selection = [service_priority1]
-    scaler = None
-    with patch("assemblyline_core.scaler.scaler_server.NAMESPACE", namespace):
-        scaler = ScalerServer(config=new_config, datastore=datastore_connection, redis=redis_connection,
-                              redis_persist=redis_connection,
-                              service_priority=test_data.service_priority, core_priority=test_data.core_priority)
-
-    assert scaler is not None
-    assert scaler.service_node_affinity_map.get("service-1") is not None
-    assert scaler.service_node_tolerations_map.get("service-1") is not None
-
-    # Scenario: service 1 can only be scheduled on node2 and node3
-    # Expected: service 1 has 2 running pods and 1 pending pod
-    test_service = Service(
-        {
-            "name": "service-1",
-            "version": f'{FRAMEWORK_VERSION}.{SYSTEM_VERSION}.-1',
-            "enabled": True,
-            "docker_config": {"image": "somefakedockerimage:latest"},
-            "min_instances": 3
-        })
-    scaler._sync_service(test_service)
-
-    service_pods = None
-    pod_running = []
-    pod_pending = []
-    # retry getting service pods to give kubernetes a few seconds to create pods
-    for _i in range(5):
-        service_pods = core_api.list_namespaced_pod(
-            namespace=namespace, label_selector=f"component={test_service.name}"
+    # patch the scaler server config for the test
+    with patch("assemblyline_core.scaler.scaler_server.KUBERNETES_AL_CONFIG", "true"), \
+            patch("assemblyline_core.scaler.scaler_server.NAMESPACE", test_data.namespace):
+        yield ScalerServer(
+            config=new_config,
+            datastore=datastore_connection,
+            redis=redis_connection,
+            redis_persist=redis_connection,
+            service_priority=test_data.service_priority,
+            core_priority=test_data.core_priority,
         )
 
-        pod_running = list(filter(lambda p: p.status.phase == "Running", service_pods.items))
-        pod_pending = list(filter(lambda p: p.status.phase == "Pending", service_pods.items))
 
-        if len(service_pods.items) >= test_service.min_instances and len(pod_running) == 2:
-            break
-
-        sleep(1)
-
-    assert service_pods is not None
-    assert len(service_pods.items) == test_service.min_instances
-
-    assert len(pod_running) == 2
-    assert len(pod_running) + len(pod_pending) == test_service.min_instances
-
-    # make sure the running pod is actually scheduled on node2 and node3
-    running_node_list = set([p.spec.node_name for p in pod_running])
-
-    assert test_data.node_2 in running_node_list
-    assert test_data.node_3 in running_node_list
-
-
-@patch("assemblyline_core.scaler.scaler_server.KUBERNETES_AL_CONFIG", "true")
-def test_create_service_with_no_selector(new_config, datastore_connection, redis_connection, kubectl_api):
-
+@pytest.mark.parametrize(
+    "scaler, expected_affinity, expected_tolerations, expected_nodes",
+    [
+        # Scenario: service 1 can only be scheduled on node2 and each of the 3 nodes only have capacity of 1 pod.
+        # Expected: service 1 has 1 running pod on node2 and have 2 pods on pending.
+        pytest.param(
+            [{
+                "service_name": "service-1",
+                "affinity": {"label": [{"key": "label1", "operator": "In", "values": ["test1"]}]},
+            }],
+            True,
+            False,
+            {2},
+            id="node-selector-without-toleration",
+        ),
+        # Scenario: service 1 can only be scheduled on node2 and node3
+        # Expected: service 1 has 2 running pods and 1 pending pod
+        pytest.param(
+            [{
+                "service_name": "service-1",
+                "affinity": {"label": [{"key": "label1", "operator": "In", "values": ["test1"]}]},
+                "tolerations": [{"key": "taint1", "operator": "Exists", "effect": "NoSchedule"}],
+            }],
+            True,
+            True,
+            {2, 3},
+            id="node-selector-with-toleration",
+        ),
+        # Scenario: service 1 can only be scheduled on node1 and node2
+        # Expected: service 1 has 2 running pods and 1 pending pod
+        pytest.param([], False, False, {1, 2}, id="no-node-selector"),
+    ],
+    indirect=["scaler"],
+)
+def test_create_service_with_node_selection(
+    scaler, expected_affinity, expected_tolerations, expected_nodes, kubectl_api
+):
+    # check service node selection maps
     test_data, core_api, _ = kubectl_api
+    assert (scaler.service_node_affinity_map.get("service-1") is not None) is expected_affinity
+    assert (scaler.service_node_tolerations_map.get("service-1") is not None) is expected_tolerations
 
-    namespace = test_data.namespace
-    # Test Kubernetes nodes labels and taints are setup as such
-    # Labels:
-    # node1 -> no test label
-    # node2 -> label1: test1
-    # node3 -> label1: test1
-    # Taints:
-    # node1 -> no test taint
-    # node2 -> no test taint
-    # node3 -> key1:value1 (NoSchedule)
-
-    # patch nodes with labels to test selector and tolerations
-    node2 = V1Node(metadata=V1ObjectMeta(name=test_data.node_2, labels={"label1": "test1"}))
-    core_api.patch_node(body=node2, name=test_data.node_2)
-
-    # applying taint to nodes and also retaining the default taint for this entire environment
-    node_taints = test_data.default_node_taints
-    node_taints.append(V1Taint(effect="NoSchedule", key="taint1", value="value1"))
-    node3 = V1Node(metadata=V1ObjectMeta(name=test_data.node_3, labels={"label1": "test1"}),
-                   spec=V1NodeSpec(taints=node_taints))
-    core_api.patch_node(body=node3, name=test_data.node_3)
-
-    # service-1: selector label1:test1 => can only be scheduled on node2 (no toleration)
-    # service-2: selector label1:test1, toleration for key1:value1 => can be scheduled on node2, node3
-    # service-3: no selector => can be scheduled on node1, node2
-
-    scaler = None
-    with patch("assemblyline_core.scaler.scaler_server.NAMESPACE", namespace):
-        scaler = ScalerServer(config=new_config, datastore=datastore_connection, redis=redis_connection,
-                              redis_persist=redis_connection,
-                              service_priority=test_data.service_priority, core_priority=test_data.core_priority)
-
-    assert scaler is not None
-    assert scaler.service_node_affinity_map.get("service-1") is None
-    assert scaler.service_node_tolerations_map.get("service-1") is None
-
-    # Scenario: service 1 can only be scheduled on node1 and node2
-    # Expected: service 1 has 2 running pods and 1 pending pod
+    # create test service to assess node selection and sync with controller
     test_service = Service(
         {
             "name": "service-1",
             "version": f'{FRAMEWORK_VERSION}.{SYSTEM_VERSION}.-1',
             "enabled": True,
             "docker_config": {"image": "somefakedockerimage:latest"},
-            "min_instances": 3
-        })
+            "min_instances": 3,
+        }
+    )
     scaler._sync_service(test_service)
 
+    # wait for pods to be scheduled
     service_pods = None
     pod_running = []
     pod_pending = []
-
-    # retry getting service pods to give kubernetes a few seconds to create pods
-    for _i in range(5):
+    for _ in range(5):
         service_pods = core_api.list_namespaced_pod(
-            namespace=namespace, label_selector=f"component={test_service.name}"
+            namespace=test_data.namespace, label_selector=f"component={test_service.name}"
         )
-
-        pod_running = list(filter(lambda p: p.status.phase == "Running", service_pods.items))
-        pod_pending = list(filter(lambda p: p.status.phase == "Pending", service_pods.items))
-
-        if len(service_pods.items) >= test_service.min_instances and len(pod_running) == 2:
+        pod_running = [pod for pod in service_pods.items if pod.status.phase == "Running"]
+        pod_pending = [pod for pod in service_pods.items if pod.status.phase == "Pending"]
+        if len(service_pods.items) >= test_service.min_instances and len(pod_running) == len(expected_nodes):
             break
         sleep(1)
 
-    assert service_pods is not None
-    assert len(service_pods.items) == test_service.min_instances
-    pod_running = list(filter(lambda p: p.status.phase == "Running", service_pods.items))
-    pod_pending = list(filter(lambda p: p.status.phase == "Pending", service_pods.items))
+    # check final pod placement
+    assert service_pods is not None # pods should exist
+    assert len(service_pods.items) == test_service.min_instances # correct number of pods
+    assert len(pod_running) == len(expected_nodes) # pods running on expected nodes
 
-    assert len(pod_running) == 2
+    # all pods accounted for (whether running or pending)
     assert len(pod_running) + len(pod_pending) == test_service.min_instances
 
-    # make sure the running pod is actually scheduled on node1 and node2
-    running_node_list = set([p.spec.node_name for p in pod_running])
-
-    assert test_data.node_1 in running_node_list
-    assert test_data.node_2 in running_node_list
+    # make sure pods are on expected nodes (and not scheduled elsewhere)
+    assert {pod.spec.node_name for pod in pod_running} == {
+        getattr(test_data, f"node_{node_num}") for node_num in expected_nodes
+    }
