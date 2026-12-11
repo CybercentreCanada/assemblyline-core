@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from time import sleep
 from typing import List, Optional, Tuple
 from itertools import chain
+from copy import deepcopy
 
 import urllib3
 from assemblyline.odm.models.config import Selector, Toleration
@@ -983,7 +984,7 @@ class KubernetesController(ControllerInterface):
         init_containers: List[V1Container] = []
 
         # update node tolerations
-        tolerations = self.default_service_tolerations
+        tolerations = deepcopy(self.default_service_tolerations)
         if node_tolerations:
             tolerations.extend([V1Toleration(**toleration.as_primitives()) for toleration in node_tolerations])
 

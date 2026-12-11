@@ -310,11 +310,11 @@ class ScalerServer(ThreadedCoreBase):
         self.service_node_affinity_map = dict()
         self.service_node_tolerations_map = dict()
 
-        for node_priority in self.config.core.scaler.service_node_selection:
-            if node_priority.affinity:
-                self.service_node_affinity_map.update({node_priority.service_name: node_priority.affinity})
-            if node_priority.tolerations:
-                self.service_node_tolerations_map.update({node_priority.service_name: node_priority.tolerations})
+        for node_selection in self.config.core.scaler.service_node_selection:
+            if node_selection.affinity:
+                self.service_node_affinity_map.update({node_selection.service_name: node_selection.affinity})
+            if node_selection.tolerations:
+                self.service_node_tolerations_map.update({node_selection.service_name: node_selection.tolerations})
 
         core_env: dict[str, str] = {}
 
