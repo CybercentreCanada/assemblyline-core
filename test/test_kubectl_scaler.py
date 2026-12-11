@@ -118,9 +118,11 @@ def kubectl_api(new_config):
                                         status=V1NodeStatus(allocatable=pod_allocation, capacity=pod_allocation),
                                         spec=V1NodeSpec(taints=test_data.default_node_taints)))
 
+        # add label to node2
         node2 = V1Node(metadata=V1ObjectMeta(name=test_data.node_2, labels={"label1": "test1"}))
         core_api.patch_node(body=node2, name=test_data.node_2)
 
+        # add the same label to node3 along with additional taints
         node3 = V1Node(
             metadata=V1ObjectMeta(name=test_data.node_3, labels={"label1": "test1"}),
             spec=V1NodeSpec(taints=[
