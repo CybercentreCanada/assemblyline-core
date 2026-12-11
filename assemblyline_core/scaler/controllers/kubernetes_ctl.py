@@ -13,9 +13,10 @@ from collections import OrderedDict, defaultdict
 from datetime import datetime, timedelta
 from time import sleep
 from typing import List, Optional, Tuple
+from itertools import chain
 
 import urllib3
-from assemblyline.odm.models.config import Selector
+from assemblyline.odm.models.config import Selector, Toleration
 from assemblyline.odm.models.service import (
     DependencyConfig,
     DockerConfig,
@@ -180,11 +181,12 @@ def selector_to_list_filters(selector: Selector) -> Tuple[Optional[str], Optiona
     return field_selector, label_selector
 
 
-def selector_to_node_affinity(selector: Selector) -> Optional[V1Affinity]:
+def selector_to_node_affinity(selector: Selector, extra_selector: Optional[Selector] = None) -> Optional[V1Affinity]:
     """Return the selector as a kubernetes affinity."""
 
     label_expressions = []
-    for label in selector.label:
+    extra_label = [] if not extra_selector else extra_selector.label
+    for label in chain(selector.label, extra_label):
         label_expressions.append(V1NodeSelectorRequirement(
             key=label.key,
             operator=label.operator,
@@ -192,7 +194,8 @@ def selector_to_node_affinity(selector: Selector) -> Optional[V1Affinity]:
         ))
 
     field_expressions = []
-    for field in selector.field:
+    extra_field = [] if not extra_selector else extra_selector.field
+    for field in chain(selector.field, extra_field):
         field_expressions.append(V1NodeSelectorRequirement(
             key=field.key,
             operator='In' if field.equal else 'NotIn',
@@ -465,10 +468,19 @@ class KubernetesController(ControllerInterface):
 
     def add_profile(self, profile, scale=0):
         """Tell the controller about a service profile it needs to manage."""
-        self._create_deployment(profile.name, self._deployment_name(profile.name),
-                                profile.container_config, profile.shutdown_seconds, scale,
-                                change_key=profile.config_blob, core_mounts=profile.privileged,
-                                security_context=self.security_policy)
+
+        self._create_deployment(
+            profile.name,
+            self._deployment_name(profile.name),
+            profile.container_config,
+            profile.shutdown_seconds,
+            scale,
+            change_key=profile.config_blob,
+            core_mounts=profile.privileged,
+            security_context=self.security_policy,
+            node_affinity=profile.node_affinity,
+            node_tolerations=profile.node_tolerations,
+        )
         self._external_profiles[profile.name] = profile
 
     def _loop_forever(self, function):
@@ -855,12 +867,24 @@ class KubernetesController(ControllerInterface):
             readiness_probe=health_probe
         )]
 
-    def _create_deployment(self, service_name: str, deployment_name: str, docker_config: DockerConfig,
-                           shutdown_seconds: int, scale: int, labels: dict[str, str] = None,
-                           volumes: list[V1Volume] = None, mounts: list[V1VolumeMount] = None,
-                           core_mounts: bool = False, change_key: str = '', high_priority: bool = False,
-                           deployment_strategy: V1DeploymentStrategy = V1DeploymentStrategy(),
-                           security_context: V1SecurityContext = None):
+    def _create_deployment(
+        self,
+        service_name: str,
+        deployment_name: str,
+        docker_config: DockerConfig,
+        shutdown_seconds: int,
+        scale: int,
+        labels: dict[str, str] = None,
+        volumes: list[V1Volume] = None,
+        mounts: list[V1VolumeMount] = None,
+        core_mounts: bool = False,
+        change_key: str = "",
+        high_priority: bool = False,
+        deployment_strategy: V1DeploymentStrategy = V1DeploymentStrategy(),
+        security_context: V1SecurityContext = None,
+        node_affinity: Optional[Selector] = None,
+        node_tolerations: Optional[List[Toleration]] = None,
+    ):
         # Build a cache key to check for changes, just trying to only patch what changed
         # will still potentially result in a lot of restarts due to different kubernetes
         # systems returning differently formatted data
@@ -958,6 +982,13 @@ class KubernetesController(ControllerInterface):
         # Prepare initContainers, if necessary
         init_containers: List[V1Container] = []
 
+        # update node tolerations
+        tolerations = self.default_service_tolerations
+        if node_tolerations:
+            tolerations.extend([V1Toleration(**toleration.as_primitives()) for toleration in node_tolerations])
+
+        # add linux node selector and node affinity to the same list
+        affinity = selector_to_node_affinity(self.linux_node_selector, node_affinity)
         # Ensure AL user has the right access on volume mounts
         # Ignore ownership changes involving Secret/ConfigMap mounts
         chown_mounts: List[V1VolumeMount] = [m for i, m in enumerate(all_mounts)
@@ -975,14 +1006,15 @@ class KubernetesController(ControllerInterface):
         pod = V1PodSpec(
             init_containers=init_containers,
             volumes=all_volumes,
-            containers=self._create_containers(service_name, deployment_name, docker_config,
-                                               all_mounts, security_context, core_container=core_mounts),
+            containers=self._create_containers(
+                service_name, deployment_name, docker_config, all_mounts, security_context, core_container=core_mounts
+            ),
             priority_class_name=self.dependency_priority if high_priority else self.priority,
             termination_grace_period_seconds=shutdown_seconds,
             security_context=V1PodSecurityContext(fs_group=1000),
             service_account_name=service_account,
-            affinity=selector_to_node_affinity(self.linux_node_selector),
-            tolerations=self.default_service_tolerations,
+            affinity=affinity,
+            tolerations=tolerations,
             automount_service_account_token=False,
         )
 
