@@ -1278,8 +1278,16 @@ class KubernetesController(ControllerInterface):
             mounts.append(V1VolumeMount(mount_path=volume_spec.mount_path, name=mount_name))
         return volumes, mounts, deployment_strategy
 
-    def start_stateful_container(self, service_name: str, container_name: str,
-                                 spec, labels: dict[str, str], change_key: str):
+    def start_stateful_container(
+        self,
+        service_name: str,
+        container_name: str,
+        spec,
+        labels: dict[str, str],
+        change_key: str,
+        node_affinity,
+        node_tolerations,
+    ):
         # Setup PVC
         deployment_name = self._dependency_name(service_name, container_name)
         volumes, mounts, deployment_strategy = self._get_volumes_mounts_strategy(deployment_name, container_name, spec)
@@ -1300,10 +1308,23 @@ class KubernetesController(ControllerInterface):
         # Setup the deployment itself
         labels['container'] = container_name
         spec.container.environment.append({'name': 'AL_INSTANCE_KEY', 'value': instance_key})
-        self._create_deployment(service_name, deployment_name, spec.container,
-                                30, 1, labels, volumes=volumes, mounts=mounts, high_priority=True,
-                                core_mounts=spec.run_as_core, change_key=change_key,
-                                deployment_strategy=deployment_strategy, security_context=self.security_policy)
+        self._create_deployment(
+            service_name,
+            deployment_name,
+            spec.container,
+            30,
+            1,
+            labels,
+            volumes=volumes,
+            mounts=mounts,
+            high_priority=True,
+            core_mounts=spec.run_as_core,
+            change_key=change_key,
+            deployment_strategy=deployment_strategy,
+            security_context=self.security_policy,
+            node_affinity=node_affinity,
+            node_tolerations=node_tolerations,
+        )
 
         # Setup a service to direct to the deployment
         try:

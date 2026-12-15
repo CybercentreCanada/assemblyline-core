@@ -531,6 +531,9 @@ class ScalerServer(ThreadedCoreBase):
                     return
                 self._sync_service(service)
 
+    def _get_service_dependency_name(self, service_name, dependency_name):
+        return f"{service_name}-{dependency_name}"
+
     def sync_services(self):
         last_synced_profiles = None
         while self.running:
@@ -681,12 +684,18 @@ class ScalerServer(ThreadedCoreBase):
                         # Dependency already exists, skip
                         continue
                     self.log.info(f'Launching {service.name} dependency {_n}')
+                    dep_name = self._get_service_dependency_name(service.name, _n)
+                    dep_node_affinity = self.service_node_affinity_map.get(dep_name, None)
+                    dep_node_tolerations = self.service_node_tolerations_map.get(dep_name, None)
+
                     self.controller.start_stateful_container(
                         service_name=service.name,
                         container_name=_n,
                         spec=dependency,
-                        labels={'dependency_for': service.name},
-                        change_key=dependency_blobs.get(_n, '')
+                        labels={"dependency_for": service.name},
+                        change_key=dependency_blobs.get(_n, ""),
+                        node_affinity=dep_node_affinity,
+                        node_tolerations=dep_node_tolerations,
                     )
 
             # If the conditions for running are met deploy or update service containers

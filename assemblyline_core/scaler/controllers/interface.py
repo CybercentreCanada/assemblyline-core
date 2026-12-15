@@ -66,7 +66,16 @@ class ControllerInterface:
     def stateful_container_key(self, service_name: str, container_name: str, spec, change_key: str) -> Optional[str]:
         raise NotImplementedError()
 
-    def start_stateful_container(self, service_name: str, container_name: str, spec, labels, change_key):
+    def start_stateful_container(
+        self,
+        service_name: str,
+        container_name: str,
+        spec,
+        labels,
+        change_key,
+        node_affinity,
+        node_tolerations,
+    ):
         raise NotImplementedError()
 
     def stop_containers(self, labels):
