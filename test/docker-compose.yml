@@ -40,6 +40,12 @@ services:
       timeout: 5s
       retries: 3
 
+  # simulating kubernetes cluster
+  kwok:
+    image: registry.k8s.io/kwok/cluster:v0.4.0-k8s.v1.28.0
+    ports:
+      - "8080:8080"
+
   pytest:
     build:
       context: ../..
@@ -48,6 +54,7 @@ services:
         - PYTHON_VERSION=${PYTHON_VERSION:-3.14}
     environment:
       PYTHONUNBUFFERED: "1"
+      KUBECONFIG: "/etc/assemblyline/kubeconfig"
     volumes:
       - ${PATH_REWRITE:-.}/config/:/etc/assemblyline/
       - ${ROOT_REWRITE:-../../assemblyline-base}:/opt/alv4/assemblyline-base

@@ -6,6 +6,7 @@ import time
 import uuid
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
+from assemblyline.odm.models.config import Selector, Toleration
 
 import docker
 from assemblyline.odm.models.service import DependencyConfig, DockerConfig
@@ -61,7 +62,7 @@ class DockerController(ControllerInterface):
             self.external_network = network
             break
         else:
-            self.external_network = self.client.networks.create(name='external', internal=False)
+            self.external_network = self.client.networks.create(name="external", internal=False)
 
         for network in self.client.networks.list(names=[AL_CORE_NETWORK]):
             self.core_network = network
@@ -118,7 +119,6 @@ class DockerController(ControllerInterface):
         for event in self.client.events(decode=True, filters=oom_filter):
             self.log.warning(f"Container {event.get('Actor', {}).get('Attributes', {}).get('name', 'unknown')}"
                              "killed by OOM")
-
 
     def find_service_server(self):
         service_server_container = None
@@ -191,7 +191,6 @@ class DockerController(ControllerInterface):
                 network.connect(self.service_server, aliases=aliases)
                 return
             raise e
-
 
     def _start(self, service_name):
         """Launch a docker container in a manner suitable for Assemblyline."""
@@ -479,8 +478,16 @@ class DockerController(ControllerInterface):
             pass
         return None
 
-    def start_stateful_container(self, service_name: str, container_name: str, spec: DependencyConfig,
-                                 labels: dict[str, str], change_key: str):
+    def start_stateful_container(
+        self,
+        service_name: str,
+        container_name: str,
+        spec: DependencyConfig,
+        labels: dict[str, str],
+        change_key: str,
+        node_affinity,
+        node_tolerations,
+    ):
         import docker.errors
         deployment_name = f'{self._prefix}{service_name.lower()}_{container_name.lower()}'
         self.log.info("Killing stale container...")
